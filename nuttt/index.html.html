@@ -1,0 +1,273 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>NUTRIFYY — Uganda Foods Nutrition (MVP)</title>
+  <style>
+    :root { font-family: system-ui, -apple-system, Segoe UI, Roboto, Ubuntu, Cantarell, Noto Sans, Arial, "Apple Color Emoji", "Segoe UI Emoji"; }
+    body { margin:0; background:#0b0f14; color:#e6edf3; }
+    .wrap { max-width:900px; margin:24px auto; padding:0 16px; }
+    .card { background:#111823; border:1px solid #1f2a3a; border-radius:16px; padding:18px; box-shadow:0 10px 30px rgba(0,0,0,.25) }
+    h1 { font-size:24px; margin:8px 0 18px }
+    h2 { font-size:18px; margin:16px 0 8px }
+    .row { display:flex; gap:16px; flex-wrap:wrap }
+    .col { flex:1 1 280px }
+    button, select { background:#0e1520; color:#e6edf3; border:1px solid #2a3950; border-radius:12px; padding:10px 12px; font-size:14px; width:100% }
+    button { cursor:pointer; transition:.2s }
+    button:hover { background:#152033 }
+    .pill { display:inline-block; padding:6px 12px; border-radius:999px; border:1px solid #2a3950; background:#0b1320; font-size:12px }
+    #preview { width:100%; max-height:340px; object-fit:contain; border-radius:12px; border:1px dashed #2a3950; background:#0e1520 }
+    table { width:100%; border-collapse:collapse }
+    td, th { border-bottom:1px solid #1f2a3a; padding:8px; text-align:left }
+    .muted { color:#9fb0c2; font-size:12px }
+    .ok { color:#67e8f9 } .warn { color:#fbbf24 } .bad { color:#f87171 }
+  </style>
+  <!-- TF.js + Teachable Machine helper -->
+  <script src="https://cdn.jsdelivr.net/npm/@tensorflow/tfjs@4.19.0/dist/tf.min.js"></script>
+  <script src="https://cdn.jsdelivr.net/npm/@teachablemachine/image@0.8/dist/teachablemachine-image.min.js"></script>
+</head>
+<body>
+  <div class="wrap">
+    <div class="card">
+      <h1>NUTRIFYY — Nutrition Calculator for Ugandan Foods</h1>
+      <p class="muted">This prototype uses your Teachable Machine image model (for <b>matooke</b> and <b>rice</b>) and a Google Sheets API for nutrition per 100 g. You can also override the prediction manually.</p>
+
+      <div class="row">
+        <div class="col">
+          <h2>1) Add a photo</h2>
+          <!-- hidden input + friendly button -->
+          <input id="file" type="file" accept="image/*" capture="environment" style="display:none" />
+          <button id="btnPick" type="button">Choose or Take Photo</button>
+          <div style="margin-top:8px"><img id="preview" /></div>
+          <div id="pred" style="margin-top:8px" class="muted">No prediction yet.</div>
+          <div style="display:flex; gap:8px; margin-top:8px">
+            <button id="btnPredict" type="button">Run Recognition</button>
+            <span class="pill">Confidence threshold: <span id="threshVal">0.6</span></span>
+          </div>
+        </div>
+
+        <div class="col">
+          <h2>2) Confirm dish</h2>
+          <label class="muted">Dish</label>
+          <select id="dish">
+            <option value="">— select —</option>
+            <option value="matooke">Matooke</option>
+            <option value="rice">Rice</option>
+          </select>
+        </div>
+      </div>
+
+      <h2 style="margin-top:18px">3) Per 100 g Nutrition (guide)</h2>
+      <div id="result" class="muted">Pick a dish or run recognition to see per 100 g values.</div>
+
+      <h2 style="margin-top:18px">4) Meal Balance Checker</h2>
+      <div class="muted">Tick the foods you plan to eat in this meal (no grams needed). We check main food groups.</div>
+      <div style="height:8px"></div>
+      <div id="mealList" class="row"></div>
+      <div style="height:8px"></div>
+      <button id="btnBalance" type="button">Check Balance</button>
+      <div id="balanceOut" class="muted" style="margin-top:8px"></div>
+    </div>
+
+    <p class="muted" style="margin-top:14px">Data note: values are estimates. Show your sheet as the source in your report.</p>
+  </div>
+
+  <script>
+    // ======== CONFIG ========
+    const TM_MODEL_URL = "https://teachablemachine.withgoogle.com/models/4Sl_zvKaW/"; // your TM link
+    const SHEETS_API_URL = "https://api.sheetbest.com/sheets/7b92840d-5d92-4ba8-abdc-8aa3bdb6e61e"; // your SheetBest link
+
+    // Fallback if API fails
+    const FALLBACK = {
+      matooke: { energy_kcal:120, protein_g:1.4, fat_g:0.3, carbs_g:31, fiber_g:2.3, sodium_mg:1 },
+      rice:    { energy_kcal:130, protein_g:2.4, fat_g:0.3, carbs_g:28, fiber_g:0.4, sodium_mg:1 }
+    };
+
+    // ======== IMAGE PICKER ========
+    const file = document.getElementById('file');
+    const btnPick = document.getElementById('btnPick');
+    const img = document.getElementById('preview');
+    btnPick.addEventListener('click', () => file.click());
+    file.addEventListener('change', () => {
+      const f = file.files?.[0]; if (!f) return;
+      img.src = URL.createObjectURL(f);
+      predDiv.textContent = 'Photo ready. Tap Run Recognition.';
+    });
+
+    // ======== LOAD TM MODEL ========
+    let tmModel;
+    async function loadModel() {
+      if (tmModel) return tmModel;
+      const modelURL = TM_MODEL_URL + 'model.json';
+      const metaURL  = TM_MODEL_URL + 'metadata.json';
+      tmModel = await tmImage.load(modelURL, metaURL);
+      return tmModel;
+    }
+
+    // ======== SHEETS LOADER (robust, trims keys) ========
+    async function getNutritionPer100g() {
+      try {
+        const res = await fetch(SHEETS_API_URL, { cache: 'no-store' });
+        if (!res.ok) throw new Error('Network');
+        const rows = await res.json();
+        if (!Array.isArray(rows) || rows.length === 0) return {};
+
+        const toNum = (v) => { // '130 kcal' -> 130
+          if (v === undefined || v === null) return 0;
+          const n = parseFloat(String(v).replace(/kcal/i, '').replace(/,/g, '').trim());
+          return isNaN(n) ? 0 : n;
+        };
+        const trimKeys = (obj) => { const o = {}; for (const k of Object.keys(obj)) o[k.trim()] = obj[k]; return o; };
+
+        const out = {};
+        for (const raw of rows) {
+          const row = trimKeys(raw);
+          const name = String(row['Food'] ?? row['food'] ?? row['Name'] ?? '').toLowerCase().trim();
+          if (!name) continue;
+          out[name] = {
+            energy_kcal: toNum(row['Calories (per 100g)']),
+            protein_g:   toNum(row['Protein (per 100g)']),
+            carbs_g:     toNum(row['Carbs (per 100g)']),
+            fat_g:       toNum(row['Fats (per 100g)']),
+            fiber_g:     toNum(row['Fiber (per 100g)'] ?? row['Fibre (per 100g)']),
+            sodium_mg:   toNum(row['Sodium (mg per 100g)'])
+          };
+        }
+        console.log('Parsed foods:', Object.keys(out));
+        return out;
+      } catch (e) {
+        console.warn('Sheet fetch failed, using fallback', e);
+        return FALLBACK;
+      }
+    }
+
+    // ======== UI & LOGIC ========
+    const predDiv = document.getElementById('pred');
+    const dishSel = document.getElementById('dish');
+    const resultDiv = document.getElementById('result');
+    const thresh = 0.60; document.getElementById('threshVal').textContent = String(thresh);
+
+    // Predict
+    document.getElementById('btnPredict').addEventListener('click', async () => {
+      if (!img.src) { predDiv.textContent = 'Add a photo first.'; return; }
+      predDiv.textContent = 'Loading model…';
+      try {
+        await loadModel();
+        const predictions = await tmModel.predict(img, false);
+        predictions.sort((a,b) => b.probability - a.probability);
+        const top = predictions[0];
+        const label = top.className.toLowerCase();
+        const conf = top.probability;
+        predDiv.innerHTML = `Top: <b>${label}</b> — ${(conf*100).toFixed(1)}%` +
+          (conf>=thresh ? ' <span class="ok">(confident)</span>' : ' <span class="warn">(low confidence, please confirm)</span>');
+        if (conf >= thresh) {
+          dishSel.value = label.includes('matooke') ? 'matooke' : label.includes('rice') ? 'rice' : '';
+          showPer100g();
+        }
+      } catch (e) {
+        console.error(e);
+        predDiv.innerHTML = '<span class="bad">Prediction failed. Check TM URL.</span>';
+      }
+    });
+
+    // Show per-100g when dish changes
+    dishSel.addEventListener('change', () => { showPer100g(); });
+
+    async function showPer100g() {
+      const dish = (dishSel.value || '').toLowerCase();
+      if (!dish) { resultDiv.innerHTML = 'Pick a dish to see per 100 g values.'; return; }
+      const db = await getNutritionPer100g();
+      const per100 = db[dish];
+      if (!per100) { resultDiv.innerHTML = '<span class="bad">Dish not found in sheet.</span>'; return; }
+
+      const assess = amdrAssessment(per100.energy_kcal, per100.protein_g, per100.fat_g, per100.carbs_g);
+      const tag = assess.ok ? '<span class="ok">AMDR in range (per 100 g)</span>'
+                            : '<span class="warn">Macronutrients skewed (per 100 g)</span>';
+
+      resultDiv.innerHTML = `
+        <table>
+          <tr><th>Dish (per 100 g)</th><td>${dish}</td></tr>
+          <tr><th>Energy</th><td>${per100.energy_kcal} kcal</td></tr>
+          <tr><th>Protein</th><td>${per100.protein_g} g</td></tr>
+          <tr><th>Fat</th><td>${per100.fat_g} g</td></tr>
+          <tr><th>Carbs</th><td>${per100.carbs_g} g</td></tr>
+          <tr><th>Fiber</th><td>${per100.fiber_g ?? '—'} g</td></tr>
+          <tr><th>Sodium</th><td>${per100.sodium_mg ?? '—'} mg</td></tr>
+        </table>
+        <div class="muted" style="margin-top:6px">${tag}. This is a guide; plate grams vary.</div>
+      `;
+    }
+
+    function amdrAssessment(kcal, p_g, f_g, c_g) {
+      const pK = p_g * 4, cK = c_g * 4, fK = f_g * 9;
+      const total = pK + cK + fK || 1;
+      const pct = { protein:(pK/total)*100, carbs:(cK/total)*100, fat:(fK/total)*100 };
+      const ok = pct.carbs>=45 && pct.carbs<=65 && pct.fat>=20 && pct.fat<=35 && pct.protein>=10 && pct.protein<=35;
+      return { pct, ok };
+    }
+
+    function categoryOf(name){
+      name = name.toLowerCase();
+      if (/matooke|posho|rice|chapati|cassava|sweet ?potato|yam/.test(name)) return 'carb';
+      if (/bean|peas|egg|meat|chicken|beef|fish|groundnut|g\.nut|peanut|milk|yoghurt|soy/.test(name)) return 'protein';
+      if (/sukuma|greens|vegetable|cabbage|tomato|onion|nakati|dodo|amaranth|spinach|fruit|banana|mango|pawpaw|pineapple/.test(name)) return 'vegfruit';
+      if (/oil|sauce|ghee|butter|fried/.test(name)) return 'fat';
+      return 'other';
+    }
+
+    // ------- Meal balance checker -------
+    async function buildMealList(){
+      const container = document.getElementById('mealList');
+      const db = await getNutritionPer100g();
+      const names = Object.keys(db).sort();
+      container.innerHTML = names.map(n=>{
+        const c = categoryOf(n);
+        const color = c==='carb'?'#60a5fa': c==='protein'?'#34d399': c==='vegfruit'?'#fbbf24': c==='fat'?'#f472b6':'#9fb0c2';
+        return `<label style="flex:1 1 180px; display:flex; align-items:center; gap:8px; border:1px solid #1f2a3a; border-radius:12px; padding:8px; background:#0e1520">
+          <input type="checkbox" value="${n}"/>
+          <span style="display:inline-block; width:10px; height:10px; border-radius:999px; background:${color}"></span>
+          <span style="text-transform:capitalize">${n}</span>
+          <span class="muted" style="margin-left:auto">${c}</span>
+        </label>`;
+      }).join('');
+    }
+    buildMealList();
+    if (dishSel.value) showPer100g();
+
+    document.getElementById('btnBalance').addEventListener('click', () => {
+      const checked = Array.from(document.querySelectorAll('#mealList input[type=checkbox]:checked')).map(i=>i.value);
+      if (checked.length === 0) { document.getElementById('balanceOut').innerHTML = '<span class="warn">Select at least one food.</span>'; return; }
+      const groups = new Set(checked.map(categoryOf));
+      const hasCarb = groups.has('carb');
+      const hasProtein = groups.has('protein');
+      const hasVeg = groups.has('vegfruit');
+      const hasFat = groups.has('fat');
+      let verdict = '';
+      if (hasCarb && hasProtein && hasVeg) {
+        verdict = 'Balanced ✅ (carb + protein + veg/fruit present) — Great choice! Keep portions moderate';
+      } else {
+        const missing = [];
+        if (!hasCarb) missing.push('carb');
+        if (!hasProtein) missing.push('protein');
+        if (!hasVeg) missing.push('vegfruit');
+        const tipsMap = {
+          carb: 'Add rice, matooke, or posho',
+          protein: 'Add beans, eggs, or fish',
+          vegfruit: 'Add sukuma, cabbage, or banana'
+        };
+        verdict = 'Not balanced ❌';
+        const suggestions = missing.map(m=>tipsMap[m]||'').filter(Boolean);
+        if (suggestions.length) verdict += ' — ' + suggestions.join('; ');
+      }
+      const notes = hasFat ? 'Includes added fat/oil — keep moderate.' : 'Consider a small amount of healthy fat (e.g., groundnuts, avocado).';
+      document.getElementById('balanceOut').innerHTML =
+        `<div class="pill" style="background:${hasCarb && hasProtein && hasVeg ? '#065f46' : '#7f1d1d'}; color:white">${verdict}</div>
+         <div class="muted" style="margin-top:6px">${notes}</div>`;
+    });
+
+    // Debug helper
+    window.addEventListener('error', (e)=> console.warn('Runtime error:', e?.message));
+  </script>
+</body>
+</html>
